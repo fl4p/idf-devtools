@@ -33,8 +33,11 @@ idf.py flash monitor                                  # archives the ELF after f
 
 Each unique build is stored once as `elf-archive/blobs/<sha8>.elf.zst`
 (`zstd -19`, ~3.6× smaller); every flash appends a `{ts, device, method,
-version, sha}` line to `elf-archive/index.jsonl`. Compression runs detached so
-it never blocks the flash. Retention keeps the newest `ELF_ARCHIVE_KEEP` (30)
+version, sha}` line to `elf-archive/index.jsonl`. The ELF and `.bin` are first
+copied out of the build dir together, and the ELF is stored only when it hashes to
+the `.bin`'s `app_elf_sha256` and the image is the version the caller flashed;
+otherwise nothing is stored or logged. Compression then runs detached on that
+private copy, so it never blocks the flash and a rebuild cannot change it. Retention keeps the newest `ELF_ARCHIVE_KEEP` (30)
 builds plus the last `ELF_ARCHIVE_KEEP_PER_DEVICE` (3) builds of every device,
 so a burst of bench flashes cannot evict what another device runs.
 
@@ -46,9 +49,17 @@ python3 elf_archive.py decode coredump.bin                # auto-match
 python3 elf_archive.py decode --device myboard core.bin   # fallback: latest build for a device
 python3 elf_archive.py list                               # flash history
 python3 elf_archive.py find --device myboard -o fw.elf    # extract an archived ELF
+python3 elf_archive.py verify [--deep]                    # rows whose sha holds another build
 ```
 
+`find`/`decode --device` refuse a flash event whose sha holds another build's ELF
+(recorded version differs from the archived build's); `list` marks such rows with `!`.
+`verify` lists them, `--deep` also re-hashes every blob.
+
 OTA pushers can archive directly: `import elf_archive; elf_archive.archive(name, method='ota')`.
+A pusher that serves the image for minutes should take `snap = elf_archive.snapshot(bin)`
+when it picks the image, serve `snap.bin`, and pass `snap=snap` to `archive()`: the build
+dir may be rebuilt before the push ends.
 
 ### Config (env)
 - `ELF_ARCHIVE_DIR` — archive location (default: the first `elf-archive/` with an
@@ -67,7 +78,8 @@ puts `elf-archive`, `nvs-dump`, `provision`, and `peek-symbols` on `PATH`.
 ## Tests
 
 `python3 -m unittest test_elf_archive` covers the archiver logic (dedup,
-retention pruning, coredump sha auto-match, artifact derivation, round-trip).
+retention pruning, coredump sha auto-match, artifact derivation, round-trip, image/ELF
+pairing across a rebuild, index verification).
 Needs the `zstd` CLI; CI runs it on every push.
 
 ## License

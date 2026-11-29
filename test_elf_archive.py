@@ -12,6 +12,7 @@ import os
 import shutil
 import struct
 import tempfile
+import time
 import unittest
 
 import elf_archive as ea
@@ -75,8 +76,9 @@ class ElfArchiveTest(unittest.TestCase):
     # --- archive: dedup + index + round-trip ------------------------------
     @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
     def test_archive_dedup_and_index(self):
-        sha = "11" * 32
-        elf = self._write("fw.elf")
+        data = b"ELFDATA-0123456789"
+        sha = hashlib.sha256(data).hexdigest()
+        elf = self._write("fw.elf", data)
         bin = self._write("fw.bin", make_bin(sha))
         ea.archive("devA", "serial", elf=elf, bin=bin, when="2026-01-01T00:00:00", background=False)
         ea.archive("devB", "ota", elf=elf, bin=bin, when="2026-01-02T00:00:00", background=False)
@@ -99,11 +101,13 @@ class ElfArchiveTest(unittest.TestCase):
 
     @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
     def test_extract_rejects_wrong_elf(self):
-        # blob whose ELF does not hash to the recorded sha
+        # blob whose ELF does not hash to the recorded sha (archive() no longer makes one)
         sha = "22" * 32
         elf = self._write("fw.elf", b"\x7fELF" + os.urandom(64))
-        bin = self._write("fw.bin", make_bin(sha))
-        ea.archive("dev", "serial", elf=elf, bin=bin, background=False)
+        os.makedirs(ea.BLOBS_DIR)
+        json.dump({"sha": sha}, open(os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.json"), "w"))
+        ea._compress(elf, os.path.join(ea.BLOBS_DIR, "x.tmp"),
+                     os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.elf.zst"))
         with self.assertRaises(ea.ShaMismatch):
             ea.extract(sha, os.path.join(self.tmp, "bad.elf"))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "bad.elf")))
@@ -275,6 +279,132 @@ class ElfArchiveTest(unittest.TestCase):
         self.assertEqual(ea.lookup(sha="bb" * 8), "bb" * 32)
         self.assertEqual(ea.lookup(device="flat"), "bb" * 32)
         self.assertEqual(ea.lookup(device="flat", at="2026-01-02T00:00:00"), "aa" * 32)
+
+    # --- image/ELF pairing (the build dir may be rebuilt after the flash) -----
+    def _build(self, version, bd="build"):
+        """A consistent build dir: ELF + .bin whose app_elf_sha256 is the ELF's hash."""
+        bd = os.path.join(self.tmp, bd)
+        os.makedirs(bd, exist_ok=True)
+        payload = b"\x7fELF" + version.encode() + os.urandom(2048)
+        open(os.path.join(bd, "fw.elf"), "wb").write(payload)
+        sha = hashlib.sha256(payload).hexdigest()
+        open(os.path.join(bd, "fw.bin"), "wb").write(make_bin(sha, version=version))
+        return bd, payload, sha
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_rebuild_after_flash_not_filed_under_flashed_version(self):
+        # known-bad (2026-11-29): v1286 was flashed, the build dir was rebuilt to v1289
+        # before archive() ran; the row recorded v1286 with v1289's sha and ELF
+        bd, _, _ = self._build("v1286")
+        self._build("v1289")
+        ea.archive("fry", "ota-mqtt", version="v1286", build_dir=bd, background=False)
+        rows = ea._read_index()
+        self.assertFalse([r for r in rows if r["version"] == "v1286"],
+                         "v1286 must not be logged against another build's sha")
+        self.assertFalse(os.path.isdir(ea.BLOBS_DIR) and os.listdir(ea.BLOBS_DIR))
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_snapshot_survives_rebuild(self):
+        bd, payload, sha = self._build("v1286")
+        with ea.snapshot(build_dir=bd) as snap:
+            self.assertTrue(snap.verified)
+            self._build("v1289")  # rebuilt during the OTA
+            e = ea.archive("fry", "ota-mqtt", version="v1286", snap=snap, background=False)
+        self.assertEqual((e["sha"], e["version"]), (sha, "v1286"))
+        self.assertEqual(open(ea.extract(sha), "rb").read(), payload)
+        self.assertIsNone(ea.row_problem(ea._read_index()[-1]))
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_background_compresses_private_copy(self):
+        bd, payload, sha = self._build("v1")
+        snap = ea.snapshot(build_dir=bd)
+        ea.archive("dev", "serial", snap=snap, background=True)
+        snap.close()
+        self._build("v2")  # the build dir ELF changes while the worker runs
+        blob = os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.elf.zst")
+        for _ in range(200):
+            if os.path.exists(blob):
+                break
+            time.sleep(0.05)
+        self.assertEqual(open(ea.extract(sha), "rb").read(), payload)
+        self.assertEqual([n for n in os.listdir(ea.BLOBS_DIR) if n.endswith(".tmp")], [])
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_background_without_snapshot_ignores_later_rebuild(self):
+        # old worker read the build-dir ELF after archive() returned
+        bd, payload, sha = self._build("v1")
+        ea.archive("dev", "serial", build_dir=bd, background=True)
+        self._build("v2")
+        blob = os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.elf.zst")
+        for _ in range(200):
+            if os.path.exists(blob) and not os.path.exists(blob + ".tmp"):
+                break
+            time.sleep(0.05)
+        time.sleep(0.2)
+        self.assertEqual(open(ea.extract(sha), "rb").read(), payload)
+
+    def test_snapshot_refuses_mismatched_pair(self):
+        bd, _, _ = self._build("v1")
+        open(os.path.join(bd, "fw.elf"), "wb").write(b"\x7fELF-relinked")  # mid-rebuild
+        snaps = lambda: {n for n in os.listdir(tempfile.gettempdir()) if n.startswith("elf-snap-")}
+        before = snaps()
+        with self.assertRaises(ea.ShaMismatch):
+            ea.snapshot(build_dir=bd)
+        self.assertIsNone(ea.archive("dev", "serial", build_dir=bd, background=False))
+        self.assertEqual(ea._read_index(), [])
+        self.assertEqual(snaps() - before, set(), "a refused snapshot leaves no copy behind")
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_stale_marker_does_not_block_forever(self):
+        bd, payload, sha = self._build("v1")
+        os.makedirs(ea.BLOBS_DIR)
+        src = os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.elf.zst.src.tmp")
+        open(src, "wb").close()
+        self.assertIsNotNone(ea.archive("dev", "serial", build_dir=bd, background=False))
+        self.assertFalse(os.path.exists(os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.elf.zst")),
+                         "a fresh marker means another run compresses it")
+        old = time.time() - ea.STALE_S - 1
+        os.utime(src, (old, old))
+        ea.archive("dev", "serial", build_dir=bd, background=False)
+        self.assertEqual(open(ea.extract(sha), "rb").read(), payload)
+        self.assertFalse(os.path.exists(src))
+
+    def test_snapshot_of_bin_finds_elf_beside_it(self):
+        bd, payload, sha = self._build("v1", bd="elsewhere")
+        with ea.snapshot(os.path.join(bd, "fw.bin")) as snap:
+            self.assertEqual(open(snap.elf, "rb").read(), payload)
+
+    def test_snapshot_without_app_sha_is_unverified(self):
+        bd = os.path.join(self.tmp, "nosha")
+        os.makedirs(bd)
+        open(os.path.join(bd, "fw.elf"), "wb").write(b"\x7fELF")
+        open(os.path.join(bd, "fw.bin"), "wb").write(make_bin("00" * 32))
+        with ea.snapshot(build_dir=bd) as snap:
+            self.assertFalse(snap.verified)
+            self.assertEqual(snap.desc["sha"], hashlib.sha256(b"\x7fELF").hexdigest())
+
+    def _row(self, version, meta_version, sha="ab" * 32, dev="fry"):
+        os.makedirs(ea.BLOBS_DIR, exist_ok=True)
+        json.dump({"sha": sha, "version": meta_version},
+                  open(os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.json"), "w"))
+        open(os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.elf.zst"), "wb").close()
+        with open(ea.INDEX, "a") as f:
+            f.write(json.dumps(dict(ts="2026-11-29T10:49:54", device=dev, method="ota-mqtt",
+                                    version=version, sha=sha)) + "\n")
+
+    def test_lookup_and_verify_flag_row_of_other_build(self):
+        self._row("v1286", "v1289")
+        self.assertIn("v1289", ea.row_problem(ea._read_index()[0]))
+        with self.assertRaises(ea.ShaMismatch):
+            ea.lookup(device="fry")
+        self.assertEqual(ea.verify(), 1)
+        self.assertEqual(ea.lookup(sha="ab" * 8), "ab" * 32, "the blob itself is its sha's build")
+
+    def test_verify_clean(self):
+        self._row("v1", "v1")
+        self.assertIsNone(ea.row_problem(ea._read_index()[0]))
+        self.assertEqual(ea.lookup(device="fry"), "ab" * 32)
+        self.assertEqual(ea.verify(), 0)
 
 
 if __name__ == "__main__":
