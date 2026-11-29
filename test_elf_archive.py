@@ -236,6 +236,7 @@ class ElfArchiveTest(unittest.TestCase):
         os.makedirs(ea.BLOBS_DIR)
         sha = "d5" * 32
         json.dump({"sha": sha}, open(os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.json"), "w"))
+        open(os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.elf.zst"), "wb").close()
         core = os.path.join(self.tmp, "core.bin")
         note = (struct.pack("<III", 19, 72, 0x204A) + b"ESP_CORE_DUMP_INFO\x00\x00"
                 + struct.pack("<I", 0x90104) + sha.encode() + b"\x00" * 4)
@@ -249,6 +250,9 @@ class ElfArchiveTest(unittest.TestCase):
         json.dump({"sha": sha}, open(os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.json"), "w"))
         core = os.path.join(self.tmp, "core.bin")
         open(core, "wb").write(b"\x00" * 100 + bytes.fromhex(sha) + b"\xff" * 50)
+        # meta without a blob (failed compression) matches nothing
+        self.assertIsNone(ea.sha_from_core(core))
+        open(os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.elf.zst"), "wb").close()
         self.assertEqual(ea.sha_from_core(core), sha)
         # the ELF-format core stores it as 64 hex characters
         open(core, "wb").write(b"\x00" * 100 + sha.encode() + b"\xff" * 50)
