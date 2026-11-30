@@ -6,6 +6,7 @@ need it skip if it's absent).
 
     python3 -m unittest test_elf_archive
 """
+import datetime
 import hashlib
 import json
 import os
@@ -38,6 +39,7 @@ class ElfArchiveTest(unittest.TestCase):
         ea.ARCHIVE_DIR = os.path.join(self.tmp, "arch")
         ea.BLOBS_DIR = os.path.join(ea.ARCHIVE_DIR, "blobs")
         ea.INDEX = os.path.join(ea.ARCHIVE_DIR, "index.jsonl")
+        ea.PRUNED = os.path.join(ea.ARCHIVE_DIR, "pruned.jsonl")
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -355,19 +357,273 @@ class ElfArchiveTest(unittest.TestCase):
         self.assertEqual(snaps() - before, set(), "a refused snapshot leaves no copy behind")
 
     @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
-    def test_stale_marker_does_not_block_forever(self):
+    def test_unlocked_marker_does_not_block(self):
+        # known-bad: a marker left by a killed run blocked every run for STALE_S (600 s)
         bd, payload, sha = self._build("v1")
         os.makedirs(ea.BLOBS_DIR)
-        src = os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.elf.zst.src.tmp")
-        open(src, "wb").close()
+        open(self._src(sha), "wb").close()
         self.assertIsNotNone(ea.archive("dev", "serial", build_dir=bd, background=False))
-        self.assertFalse(os.path.exists(os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.elf.zst")),
-                         "a fresh marker means another run compresses it")
-        old = time.time() - ea.STALE_S - 1
-        os.utime(src, (old, old))
-        ea.archive("dev", "serial", build_dir=bd, background=False)
         self.assertEqual(open(ea.extract(sha), "rb").read(), payload)
-        self.assertFalse(os.path.exists(src))
+        self.assertFalse(os.path.exists(self._src(sha)))
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_locked_marker_waits_then_fails_loudly(self):
+        import contextlib, fcntl, io
+        bd, payload, sha = self._build("v1")
+        os.makedirs(ea.BLOBS_DIR)
+        fd = os.open(self._src(sha), os.O_CREAT | os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX)  # a live run compresses it
+        saved, ea.LOCK_WAIT_S = ea.LOCK_WAIT_S, 0.3
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertIsNone(ea.archive("dev", "serial", build_dir=bd, background=False))
+            self.assertIn("ERROR", err.getvalue())
+            self.assertEqual([r["sha"] for r in ea._read_index()], [sha], "the flash is still logged")
+        finally:
+            ea.LOCK_WAIT_S = saved
+            os.close(fd)
+        self.assertIsNotNone(ea.archive("dev", "serial", build_dir=bd, background=False))
+        self.assertEqual(open(ea.extract(sha), "rb").read(), payload)
+
+    # --- loss paths: failed/killed compression, store without a row, retention, verify --
+    def _src(self, sha):
+        return os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.elf.zst.src.tmp")
+
+    def _fake_zstd(self, body):
+        """Put a `zstd` running `body` first on PATH; `zstd -dc` still reaches the real one."""
+        d = os.path.join(self.tmp, "fakebin")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, "zstd")
+        open(p, "w").write(f'#!/bin/sh\ncase "$*" in *-dc*) exec {shutil.which("zstd")} "$@";; esac\n{body}\n')
+        os.chmod(p, 0o755)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = d + os.pathsep + old
+        self.addCleanup(os.environ.__setitem__, "PATH", old)
+        return lambda: os.environ.__setitem__("PATH", old)
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_zstd_failure_keeps_the_only_copy(self):
+        # known-bad: _compress's finally deleted .src.tmp although no blob was produced
+        import contextlib, io
+        bd, payload, sha = self._build("v1")
+        restore = self._fake_zstd("exit 1")
+        with ea.snapshot(build_dir=bd) as snap, contextlib.redirect_stderr(io.StringIO()):
+            ea.archive("fry", "ota", snap=snap, background=False)
+        self.assertEqual(open(self._src(sha), "rb").read(), payload, "the only copy must stay")
+        self.assertFalse(os.path.exists(self._src(sha)[:-8]), "no blob was produced")
+        self.assertEqual(ea.extract(sha, os.path.join(self.tmp, "x.elf")),
+                         os.path.join(self.tmp, "x.elf"), "decodable from the copy meanwhile")
+        restore()
+        bd2, _, _ = self._build("v2", bd="b2")  # any later run resumes it
+        ea.archive("bench", "serial", build_dir=bd2, background=False)
+        self.assertEqual(open(ea.extract(sha), "rb").read(), payload)
+        self.assertFalse(os.path.exists(self._src(sha)))
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_killed_worker_copy_is_resumed(self):
+        # known-bad: a worker killed mid-compression left .src.tmp that nothing ever compressed
+        import signal
+        bd, payload, sha = self._build("v1")
+        pidf = os.path.join(self.tmp, "worker.pid")
+        restore = self._fake_zstd(f'echo $PPID > {pidf}; exec sleep 30')
+        with ea.snapshot(build_dir=bd) as snap:
+            ea.archive("fry", "ota", snap=snap, background=True)
+        for _ in range(100):
+            if os.path.exists(pidf) and open(pidf).read().strip():
+                break
+            time.sleep(0.05)
+        pid = int(open(pidf).read())
+        os.killpg(pid, signal.SIGKILL)
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+                os.waitpid(pid, os.WNOHANG)
+            except (ProcessLookupError, ChildProcessError):
+                break
+            time.sleep(0.05)
+        restore()
+        self.assertTrue(os.path.exists(self._src(sha)))
+        self.assertEqual(ea.verify(), 1, "an orphan copy is a problem")
+        bd2, _, _ = self._build("v2", bd="b2")
+        ea.archive("bench", "serial", build_dir=bd2, background=False)
+        self.assertEqual(open(ea.extract(sha), "rb").read(), payload)
+        self.assertFalse(os.path.exists(self._src(sha)))
+        self.assertEqual(ea.verify(), 0)
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_store_then_death_before_row_still_decodes(self):
+        # known-bad: the pusher died after `ota <url>` was sent, before archive(): nothing stored
+        bd, payload, sha = self._build("v1286")
+        with ea.snapshot(build_dir=bd) as snap:
+            self.assertEqual(ea.store(snap, background=False), sha)
+        # ... process dies here: no index row
+        self.assertEqual(ea._read_index(), [])
+        for i in range(3):  # later flashes of other builds prune with a tight cap
+            bdi, _, _ = self._build(f"v{i}", bd=f"o{i}")
+            ea.archive("bench", "serial", build_dir=bdi, background=False)
+        ea.prune(keep=1, per_device=0)
+        core = os.path.join(self.tmp, "core.bin")
+        open(core, "wb").write(b"\0" * 64 + bytes.fromhex(sha) + b"\xff" * 64)
+        self.assertEqual(ea.sha_from_core(core), sha)
+        self.assertEqual(open(ea.extract(sha), "rb").read(), payload)
+        self.assertEqual([s for s, _, _ in ea.unindexed_builds()], [sha[:8]])
+
+    def _blob(self, sha, mtime=None):
+        os.makedirs(ea.BLOBS_DIR, exist_ok=True)
+        for n in (f"{sha[:8]}.elf.zst", f"{sha[:8]}.json"):
+            p = os.path.join(ea.BLOBS_DIR, n)
+            open(p, "w").write(json.dumps({"sha": sha}) if n.endswith("json") else "")
+            if mtime:
+                os.utime(p, (mtime, mtime))
+
+    def test_prune_keeps_unindexed_blobs(self):
+        # known-bad: prune deleted every blob without an index row
+        os.makedirs(ea.BLOBS_DIR)
+        with open(ea.INDEX, "w") as idx:
+            for i in range(3):
+                sha = f"{i:02d}" + "c" * 62
+                self._blob(sha)
+                idx.write(json.dumps(dict(ts=f"2026-01-0{i+1}T00:00:00", device="d",
+                                          method="ota", version=f"v{i}", sha=sha)) + "\n")
+        self._blob("ee" * 32)
+        open(self._src("ff" * 32), "wb").write(b"pending")
+        ea.prune(keep=1, per_device=0)
+        kept = {n.split(".")[0] for n in os.listdir(ea.BLOBS_DIR)}
+        self.assertEqual(kept, {"02cccccc", "eeeeeeee", "ffffffff"})
+
+    def test_prune_bounds_unindexed_by_mtime(self):
+        now = time.time()
+        for i in range(4):
+            self._blob(f"{i:02d}" + "d" * 62, mtime=now - 100 * (4 - i))
+        ea.prune(keep=0, per_device=0, unindexed=2)
+        kept = sorted(n.split(".")[0] for n in os.listdir(ea.BLOBS_DIR) if n.endswith(".zst"))
+        self.assertEqual(kept, ["02dddddd", "03dddddd"])
+
+    def test_verify_reports_lost_and_orphan(self):
+        # known-bad: verify said "all flash events point at their own build" for both
+        import contextlib, fcntl, io
+        os.makedirs(ea.BLOBS_DIR)
+        ea._prune_log_init()  # the prune log starts before the row
+        sha = "ab" * 32
+        with open(ea.INDEX, "w") as f:
+            f.write(json.dumps(dict(ts=ea._now_iso(), device="fry", method="ota-mqtt",
+                                    version="v1286", sha=sha)) + "\n")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(ea.verify(), 1)
+        self.assertIn("LOST abababab", out.getvalue())
+        self._blob(sha)
+        self.assertEqual(ea.verify(), 0)
+        open(self._src("cd" * 32), "wb").write(b"copy")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(ea.verify(), 1)
+        self.assertIn("ORPHAN", out.getvalue())
+        fd = os.open(self._src("cd" * 32), os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_EX)  # a live worker: not a problem
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(ea.verify(), 0)
+            self.assertIn("COMPRESSING", out.getvalue())
+        finally:
+            os.close(fd)
+
+    def test_verify_tells_pruned_from_lost(self):
+        import contextlib, io
+        os.makedirs(ea.BLOBS_DIR)
+        old = dict(ts="2026-01-01T00:00:00", device="old", method="ota", version="v0", sha="0f" * 32)
+        with open(ea.INDEX, "w") as f:
+            f.write(json.dumps(old) + "\n")  # before the prune log: blob gone, cause unknown
+            ea._prune_log_init()
+            for i in range(3):
+                sha = f"{i:02d}" + "a" * 62
+                self._blob(sha)
+                f.write(json.dumps(dict(ts=ea._now_iso(), device="d", method="ota",
+                                        version=f"v{i}", sha=sha)) + "\n")
+        ea.prune(keep=1, per_device=1)
+        saved = ea.KEEP_BUILDS, ea.KEEP_PER_DEVICE
+        ea.KEEP_BUILDS = 30  # a later, wider retention keeps the pruned builds: not lost
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(ea.verify(), 0)
+            self.assertNotIn("LOST", out.getvalue())
+            self.assertIn("UNVERIFIED 1 build(s)", out.getvalue())
+            left, = [n for n in os.listdir(ea.BLOBS_DIR) if n.endswith(".zst")]
+            os.remove(os.path.join(ea.BLOBS_DIR, left))  # deleted outside prune
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(ea.verify(), 1)
+            self.assertIn(f"LOST {left[:8]}", out.getvalue())
+        finally:
+            ea.KEEP_BUILDS, ea.KEEP_PER_DEVICE = saved
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_reflashed_after_prune_then_deleted_is_lost(self):
+        import contextlib, io
+        bd, _, sha = self._build("v1")
+        ea.archive("d", "ota", build_dir=bd, background=False)
+        ea.prune(keep=0, per_device=0, unindexed=0)
+        self.assertFalse(os.path.exists(os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.elf.zst")))
+        self.assertEqual(ea.verify(), 0, "pruned after its flash: not lost")
+        later = (datetime.datetime.now().astimezone() + datetime.timedelta(seconds=5)).isoformat()
+        ea.archive("d", "ota", build_dir=bd, when=later, background=False)  # flashed again
+        os.remove(os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.elf.zst"))  # gone outside prune
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(ea.verify(), 1)
+        self.assertIn(f"LOST {sha[:8]}", out.getvalue())
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_store_cli_exit_status(self):
+        import subprocess, sys
+        bd, payload, sha = self._build("v1")
+        env = dict(os.environ, ELF_ARCHIVE_DIR=ea.ARCHIVE_DIR)
+        cmd = [sys.executable, ea.__file__, "store", "--bin", os.path.join(bd, "fw.bin"), "--foreground"]
+        self._fake_zstd("exit 1")
+        r = subprocess.run(cmd, env=dict(env, PATH=os.environ["PATH"]), capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("ERROR", r.stderr)
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(open(ea.extract(sha), "rb").read(), payload)
+        self.assertEqual(ea._read_index(), [], "store logs no flash")
+        r = subprocess.run([sys.executable, ea.__file__, "store", "--build-dir", self.tmp + "/none"],
+                           env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+
+    # --- idf.py flash hook --------------------------------------------------
+    def _hook(self, flash):
+        import types
+        import elf_archive_ext
+        actions = {"actions": {"flash": {"callback": flash}}}
+        elf_archive_ext.action_extensions(actions, self.tmp)
+        return actions["actions"]["flash"]["callback"], types.SimpleNamespace
+
+    @unittest.skipUnless(HAVE_ZSTD, "zstd CLI not installed")
+    def test_flash_hook_archives_the_image_it_flashed(self):
+        # known-bad: the hook read the build dir after flashing; a rebuild meanwhile was archived
+        bd, payload, sha = self._build("v1")
+        cb, NS = self._hook(lambda *a, **k: self._build("v2"))
+        os.environ["ELF_ARCHIVE_DIR"] = ea.ARCHIVE_DIR
+        self.addCleanup(os.environ.pop, "ELF_ARCHIVE_DIR")
+        cb("flash", None, NS(build_dir=bd, port="/dev/cu.x"))
+        for _ in range(200):
+            if os.path.exists(os.path.join(ea.BLOBS_DIR, f"{sha[:8]}.elf.zst")):
+                break
+            time.sleep(0.05)
+        rows = ea._read_index()
+        self.assertEqual([(r["device"], r["sha"]) for r in rows], [("cu.x", sha)])
+        self.assertEqual(open(ea.extract(sha), "rb").read(), payload)
+
+    def test_flash_hook_logs_nothing_when_flash_fails(self):
+        import contextlib, io
+        bd, _, _ = self._build("v1")
+        def flash(*a, **k):
+            raise RuntimeError("serial port busy")
+        cb, NS = self._hook(flash)
+        with self.assertRaises(RuntimeError):
+            cb("flash", None, NS(build_dir=bd, port=None))
+        self.assertEqual(ea._read_index(), [])
+        cb, NS = self._hook(lambda *a, **k: None)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cb("flash", None, NS(build_dir=self.tmp + "/none", port=None))
+        self.assertIn("WARNING", out.getvalue())
 
     def test_snapshot_of_bin_finds_elf_beside_it(self):
         bd, payload, sha = self._build("v1", bd="elsewhere")

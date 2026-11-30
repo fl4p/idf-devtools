@@ -22,6 +22,13 @@ the caller flashed; a pusher that holds the image for minutes snapshots it when 
 picks it and passes ``snap=``. ``lookup``/``find``/``decode --device`` refuse an
 index row whose sha holds another build (``row_problem``); ``verify`` lists them.
 
+``store`` puts a build's ELF into the archive without an index row; a pusher calls it
+when it picks the image, before anything is sent, so a push that dies before its row
+is written still leaves a decodable build. Compression works on a private copy
+(``blobs/<sha8>.elf.zst.src.tmp``) under an flock; that copy is deleted only once the
+blob is in place and decompresses to it. A copy left by a failed or killed compression
+is resumed by the next ``store``/``archive`` (and ``extract`` reads it directly).
+
 Artifacts (``<build>/<project>.elf`` / ``.bin``) are read from
 ``<build>/project_description.json`` so this works in any ESP-IDF project; pass
 ``--elf``/``--bin`` to override. The archive lives at ``$ELF_ARCHIVE_DIR``, else the
@@ -32,25 +39,34 @@ else the main checkout's ``elf-archive/`` (a worktree never starts its own), els
 ``./elf-archive``.
 
 Retention keeps the ``$ELF_ARCHIVE_KEEP`` (30) most recently flashed builds plus
-the last ``$ELF_ARCHIVE_KEEP_PER_DEVICE`` (3) builds of every device.
+the last ``$ELF_ARCHIVE_KEEP_PER_DEVICE`` (3) builds of every device, plus the
+``$ELF_ARCHIVE_KEEP_UNINDEXED`` (20, ~9.7 MB each) newest stored builds that no index
+row names, and every build with a pending ``.src.tmp`` copy.
 
 Layout (under the archive dir):
   blobs/<sha8>.elf.zst   one zstd -19 ELF per unique build
   blobs/<sha8>.json      build meta {version, date, time, idf, sha}
   index.jsonl            one line per flash event
+  pruned.jsonl           one line per pruned build (verify tells pruned from lost)
+  .lock                  flock: storing a build + its row and pruning never interleave
 
 CLI:
   elf_archive.py archive <device> [--method ota|serial] [--build-dir DIR]
                                    [--elf P] [--bin P] [--at ISO] [--foreground]
+  elf_archive.py store  [--build-dir DIR] [--elf P] [--bin P] [--foreground]  # no index row
   elf_archive.py list   [--device D]                         # '!' = row of another build
-  elf_archive.py verify [--device D] [--deep]               # list such rows (exit 1)
+  elf_archive.py verify [--device D] [--deep]
+      # exit 1 on rows of another build, rows whose kept ELF is gone (LOST),
+      # and .src.tmp copies no run is compressing (ORPHAN)
   elf_archive.py find    --device D [--at ISO] | --sha SHA   # extract ELF to a tmp path
   elf_archive.py decode [--sha S | --device D [--at ISO]] [--search DIR] <core.bin>
       # match + esp-coredump; without an archived match, searches the build dirs of the
       # repo's git worktrees (and --search) for the ELF whose sha256 is in the core
 """
 import argparse
+import contextlib
 import datetime
+import fcntl
 import glob
 import hashlib
 import json
@@ -133,10 +149,13 @@ def _find_archive_dir(starts=None):
 ARCHIVE_DIR = os.environ.get('ELF_ARCHIVE_DIR') or _find_archive_dir()
 BLOBS_DIR = os.path.join(ARCHIVE_DIR, 'blobs')
 INDEX = os.path.join(ARCHIVE_DIR, 'index.jsonl')
+PRUNED = os.path.join(ARCHIVE_DIR, 'pruned.jsonl')
 APP_DESC_MAGIC = 0xABCD5432
 ZSTD_LEVEL = '19'
 KEEP_BUILDS = int(os.environ.get('ELF_ARCHIVE_KEEP', '30'))  # prune all but the N newest builds
 KEEP_PER_DEVICE = int(os.environ.get('ELF_ARCHIVE_KEEP_PER_DEVICE', '3'))  # ...and each device's last N
+KEEP_UNINDEXED = int(os.environ.get('ELF_ARCHIVE_KEEP_UNINDEXED', '20'))  # ...and the newest N without a row
+LOCK_WAIT_S = 120  # wait this long for another run compressing the same build
 
 
 def default_artifacts(build_dir='build'):
@@ -180,6 +199,54 @@ def _now_iso():
     return datetime.datetime.now().astimezone().isoformat(timespec='seconds')
 
 
+def _prune_log_init():
+    if not os.path.exists(PRUNED):
+        os.makedirs(ARCHIVE_DIR, exist_ok=True)
+        with open(PRUNED, 'a') as f:
+            f.write(json.dumps(dict(start=_now_iso())) + '\n')
+
+
+def _pruned():
+    """(start of the prune log, {sha8: time it was last pruned}); None, {} without a log."""
+    if not os.path.exists(PRUNED):
+        return None, {}
+    start, out = None, {}
+    with open(PRUNED) as f:
+        for line in f:
+            if line.strip():
+                r = json.loads(line)
+                start = start or r.get('start')
+                if 'sha8' in r:
+                    out[r['sha8']] = max(out.get(r['sha8'], _dt(r['ts'])), _dt(r['ts']))
+    return _dt(start), out
+
+
+_alock = [0, None]
+
+
+@contextlib.contextmanager
+def _archive_lock():
+    """Archive-wide flock (re-entrant in-process): storing a build plus its index row and
+    pruning never interleave, so a prune cannot drop a build a run just reported stored."""
+    if not _alock[0]:
+        os.makedirs(ARCHIVE_DIR, exist_ok=True)
+        fd = os.open(os.path.join(ARCHIVE_DIR, '.lock'), os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _alock[1] = fd
+    _alock[0] += 1
+    try:
+        yield
+    finally:
+        _alock[0] -= 1
+        if not _alock[0]:
+            os.close(_alock[1])
+
+
+def _dt(ts):
+    d = datetime.datetime.fromisoformat(ts)
+    return d if d.tzinfo else d.astimezone()
+
+
 def _read_index():
     if not os.path.exists(INDEX):
         return []
@@ -192,16 +259,31 @@ def _read_index():
     return out
 
 
+def _file_sha(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _compress(elf, tmp, blob, rm_src=False):
-    """zstd-compress `elf` to `tmp`, then atomically rename to `blob` so a reader
-    never sees a partial file. Used inline (foreground) and as a detached worker.
-    `rm_src` deletes `elf` afterwards (a private copy made by archive())."""
+    """zstd-compress `elf` to `tmp`, check it decompresses to `elf`, then rename it to
+    `blob` atomically. Used inline (foreground) and as a detached worker. `rm_src`
+    deletes `elf` only once `blob` is in place; on any failure it stays to be resumed."""
+    want = _file_sha(elf)
     try:
         subprocess.run(['zstd', f'-{ZSTD_LEVEL}', '-q', '-f', elf, '-o', tmp], check=True)
+        out = subprocess.run(['zstd', '-dc', tmp], capture_output=True, check=True).stdout
+        if hashlib.sha256(out).hexdigest() != want:
+            raise ShaMismatch(f'{tmp} does not decompress to {elf}')
         os.replace(tmp, blob)
-    finally:
-        if rm_src and os.path.exists(elf):
-            os.unlink(elf)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    if rm_src:
+        os.unlink(elf)
 
 
 class ShaMismatch(Exception):
@@ -209,9 +291,9 @@ class ShaMismatch(Exception):
 
 
 def _copy_hash(src, dst):
-    """Copy `src` to `dst`, returning the sha256 of exactly the bytes written."""
+    """Copy `src` to `dst` (a path or a writable fd), returning the sha256 of the bytes written."""
     h = hashlib.sha256()
-    with open(src, 'rb') as fi, open(dst, 'wb') as fo:
+    with open(src, 'rb') as fi, open(dst, 'wb', closefd=not isinstance(dst, int)) as fo:
         for chunk in iter(lambda: fi.read(1 << 20), b''):
             h.update(chunk)
             fo.write(chunk)
@@ -280,10 +362,11 @@ def archive(device, method='ota', elf=None, bin=None, when=None, version=None,
     `snap` is a Snapshot taken when the image was chosen (pass it when the build dir
     may be rebuilt before this runs); without one, a snapshot is taken now. The ELF
     is stored only when it hashes to the image's app_elf_sha256 and `version` (if
-    given) is the image's own; otherwise nothing is stored or logged. Compression
+    given) is the image's own; otherwise nothing is stored or logged. When storing
+    fails the flash is still logged (verify then reports it LOST). Compression
     (~9 s) runs detached on a private copy, so it never blocks the flash flow and
     a rebuild cannot change it; the blob appears atomically when done. Prunes to
-    KEEP_BUILDS afterwards. Returns the index entry dict, or None."""
+    KEEP_BUILDS afterwards. Returns the index entry dict, None when not stored."""
     own = snap is None
     try:
         if own:
@@ -301,30 +384,151 @@ def archive(device, method='ota', elf=None, bin=None, when=None, version=None,
             snap.close()
 
 
-STALE_S = 600  # a compression marker older than this is left by a killed run
+def _paths(sha8):
+    blob = os.path.join(BLOBS_DIR, f'{sha8}.elf.zst')
+    return blob, blob + '.tmp', blob + '.src.tmp'
 
 
-def _claim(src, tmp):
-    """Create `src` exclusively as the in-progress marker of one build's compression.
-    False while another run holds it (or its zstd output `tmp` is fresh); markers older
-    than STALE_S are removed first."""
-    for _ in range(2):
+def _lock(path, wait=0.0):
+    """fd of `path` (created if missing) holding its exclusive flock, else None after
+    `wait` s. The lock dies with its holder, so a killed run never blocks the next."""
+    end = time.time() + wait
+    while True:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
         try:
-            if os.path.exists(tmp) and time.time() - os.path.getmtime(tmp) < STALE_S:
-                return False
-            os.close(os.open(src, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
-            return True
-        except FileExistsError:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.path.samestat(os.fstat(fd), os.stat(path)):
+                return fd
+        except (BlockingIOError, FileNotFoundError):
             pass
-        try:
-            if time.time() - os.path.getmtime(src) < STALE_S:
-                return False
-        except FileNotFoundError:
+        os.close(fd)
+        if time.time() >= end:
+            return None
+        time.sleep(0.2)
+
+
+def _held(path):
+    """True while a live run holds `path`'s flock."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def _run(fd, src, tmp, blob, background):
+    """Compress the locked copy `src`; a detached worker inherits `fd` and with it the lock."""
+    sha8 = os.path.basename(blob)[:8]
+    if background:
+        # own session so it outlives the flash; argv only, no shell
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), '_compress', src, tmp, blob,
+                          '--rm-src'], pass_fds=(fd,), start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f'archiving build {sha8} -> {os.path.relpath(blob)} (compressing in background)')
+    else:
+        _compress(src, tmp, blob, rm_src=True)
+        print(f'archived build {sha8} ({os.path.getsize(blob) / 1e6:.1f} MB) -> {os.path.relpath(blob)}')
+
+
+def _store(snap, background):
+    """Put snap's ELF into blobs/ (dedup by sha, no index row). Raises on failure."""
+    desc = snap.desc
+    sha, sha8 = desc['sha'], desc['sha'][:8]
+    os.makedirs(BLOBS_DIR, exist_ok=True)
+    _prune_log_init()
+    blob, tmp, src = _paths(sha8)
+    if os.path.exists(blob):
+        os.utime(blob)  # recency for KEEP_UNINDEXED
+        print(f'build {sha8} already archived')
+        return
+    fd = _lock(src, LOCK_WAIT_S)
+    if fd is None:
+        raise OSError(f'build {sha8}: {src} stayed locked by another run for {LOCK_WAIT_S} s')
+    try:
+        if os.path.exists(blob):
+            os.unlink(src)
+            print(f'build {sha8} already archived')
+            return
+        meta = os.path.join(BLOBS_DIR, f'{sha8}.json')
+        with open(meta, 'w') as f:
+            json.dump(desc, f, indent=2)
+        if _file_sha(src) != sha:  # else a whole copy left by an interrupted run
+            os.ftruncate(fd, 0)
+            if _copy_hash(snap.elf, fd) != sha:
+                os.unlink(src)
+                os.unlink(meta)
+                raise ShaMismatch(f'snapshot {snap.elf} changed')
+        _run(fd, src, tmp, blob, background)
+    finally:
+        os.close(fd)
+
+
+def resume(background=True):
+    """Compress every `.src.tmp` copy no live run holds (left by a failed or killed
+    compression) that hashes to its recorded sha; drop empty ones and ones whose blob
+    exists. Others are kept and reported. Returns the sha8s not resumed."""
+    left = []
+    names = sorted(os.listdir(BLOBS_DIR)) if os.path.isdir(BLOBS_DIR) else []
+    for name in names:
+        if not name.endswith('.elf.zst.src.tmp'):
             continue
-        for p in (src, tmp):
-            if os.path.exists(p):
-                os.unlink(p)
-    return False
+        blob, tmp, src = _paths(name[:-len('.elf.zst.src.tmp')])
+        fd = _lock(src)
+        if fd is None:
+            continue  # a live run compresses it
+        try:
+            meta = blob_meta(name[:8]) or {}
+            if os.path.exists(blob) or not os.fstat(fd).st_size:
+                for p in (src, tmp):
+                    if os.path.exists(p):
+                        os.unlink(p)
+            elif _file_sha(src) == meta.get('sha'):
+                print(f'resuming build {name[:8]} left by an interrupted run')
+                _run(fd, src, tmp, blob, background)
+            else:
+                left.append(name[:8])
+                print(f'elf-archive: WARN {src} does not hash to its build meta; kept', file=sys.stderr)
+        except (OSError, ShaMismatch, subprocess.CalledProcessError) as e:
+            left.append(name[:8])
+            print(f'elf-archive: ERROR resuming {name[:8]}: {e}; {src} kept', file=sys.stderr)
+        finally:
+            os.close(fd)
+    return left
+
+
+def store(snap=None, bin=None, elf=None, build_dir=None, background=True):
+    """Put an image's ELF into the archive without an index row, so a core of that image
+    decodes even if its flash is never logged (pusher killed mid-push, image flashed by
+    hand). Call it when the image is picked, before it is sent. Returns the build's sha
+    once the blob exists or its compression runs; else prints an ERROR, returns None."""
+    own = snap is None
+    try:
+        if own:
+            snap = snapshot(bin, elf, build_dir)
+        with _archive_lock():
+            _store(snap, background)
+    except (OSError, ShaMismatch, subprocess.CalledProcessError) as e:
+        print(f'elf-archive: ERROR {e}; not stored', file=sys.stderr)
+        return None
+    finally:
+        if own and snap:
+            snap.close()
+    _tidy(background)
+    return snap.desc['sha']
+
+
+def _tidy(background):
+    try:
+        resume(background)
+        prune()
+    except Exception as e:  # the build is stored; housekeeping only warns
+        print(f'elf-archive: WARN resume/prune failed: {e}', file=sys.stderr)
 
 
 def _archive_snap(device, method, snap, when, version, background):
@@ -337,58 +541,29 @@ def _archive_snap(device, method, snap, when, version, background):
     if not snap.verified:
         print(f'WARN: no app_elf_sha256 in {snap.src_bin}; keyed by ELF content hash '
               f'({desc["sha"][:8]}) — coredump auto-match unavailable for this build', file=sys.stderr)
-    sha = desc['sha']
-    sha8 = sha[:8]
-    os.makedirs(BLOBS_DIR, exist_ok=True)
-    blob = os.path.join(BLOBS_DIR, f'{sha8}.elf.zst')
-    tmp = blob + '.tmp'
-    src = blob + '.src.tmp'
-    if os.path.exists(blob):
-        print(f'build {sha8} already archived')
-    elif not _claim(src, tmp):
-        print(f'build {sha8} compression already in progress')
-    else:
-        try:  # private copy the compressor works on; meta only once it is complete
-            if _copy_hash(snap.elf, src) != sha:
-                raise ShaMismatch(f'snapshot {snap.elf} changed')
-            with open(os.path.join(BLOBS_DIR, f'{sha8}.json'), 'w') as f:
-                json.dump(desc, f, indent=2)
-        except BaseException:
-            os.unlink(src)
-            raise
-        if background:
-            # detached (own session) so it outlives the flash; argv-only (no
-            # shell) so paths can't be misread as shell metacharacters.
-            subprocess.Popen([sys.executable, os.path.abspath(__file__),
-                              '_compress', src, tmp, blob, '--rm-src'],
-                             start_new_session=True,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            print(f'archiving build {sha8} -> {os.path.relpath(blob)} (compressing in background)')
-        else:
-            _compress(src, tmp, blob, rm_src=True)
-            print(f'archived build {sha8} ({os.path.getsize(blob) / 1e6:.1f} MB) '
-                  f'-> {os.path.relpath(blob)}')
     entry = dict(ts=when or _now_iso(), device=device, method=method,
-                 version=version or desc.get('version'), sha=sha,
+                 version=version or desc.get('version'), sha=desc['sha'],
                  built=f"{desc.get('date', '')} {desc.get('time', '')}".strip(),
                  idf=desc.get('idf'))
-    with open(INDEX, 'a') as f:
-        f.write(json.dumps(entry) + '\n')
+    with _archive_lock():
+        try:
+            _store(snap, background)
+            ok = True
+        except (OSError, ShaMismatch, subprocess.CalledProcessError) as e:
+            ok = False  # the flash happened: still log it, so verify reports the ELF as LOST
+            print(f'elf-archive: ERROR {e}; flash logged, ELF not stored', file=sys.stderr)
+        with open(INDEX, 'a') as f:
+            f.write(json.dumps(entry) + '\n')
     print(f'logged: {entry["ts"]}  {device:<14} {method:<6} {entry["version"]}')
-    prune()
-    return entry
+    _tidy(background)
+    return entry if ok else None
 
 
-def prune(keep=KEEP_BUILDS, per_device=KEEP_PER_DEVICE):
-    """Delete builds (blob + meta) that are neither among the `keep`
-    most-recently-flashed nor among the last `per_device` builds of any device.
-    Recency is the latest index ts referencing each sha. The index itself is
-    kept intact as flash history; aged-out entries just lose their ELF."""
-    if not os.path.isdir(BLOBS_DIR):
-        return
+def _kept_indexed(rows, keep, per_device):
+    """(sha8s retention keeps for their index rows, every sha8 some row names)."""
     last_ts = {}
     by_dev = {}
-    for r in sorted(_read_index(), key=lambda r: r['ts'], reverse=True):
+    for r in sorted(rows, key=lambda r: r['ts'], reverse=True):
         s = r['sha'][:8]
         last_ts.setdefault(s, r['ts'])
         if r.get('method', '').endswith('-failed'):
@@ -400,13 +575,49 @@ def prune(keep=KEEP_BUILDS, per_device=KEEP_PER_DEVICE):
                                      reverse=True)[:keep]}
     for d in by_dev.values():
         keep_set.update(d[:per_device])
-    for name in os.listdir(BLOBS_DIR):
-        sha8 = name.split('.', 1)[0]
-        if name.endswith('.tmp') or sha8 in keep_set:
-            continue
-        os.remove(os.path.join(BLOBS_DIR, name))
-        if name.endswith('.elf.zst'):
-            print(f'pruned build {sha8} (retention cap {keep})')
+    return keep_set, set(last_ts)
+
+
+def _unindexed(indexed):
+    """{sha8: newest mtime} of the stored builds no index row names."""
+    out = {}
+    for name in os.listdir(BLOBS_DIR) if os.path.isdir(BLOBS_DIR) else []:
+        s = name.split('.', 1)[0]
+        if s not in indexed:
+            try:
+                out[s] = max(out.get(s, 0), os.path.getmtime(os.path.join(BLOBS_DIR, name)))
+            except FileNotFoundError:
+                pass
+    return out
+
+
+def prune(keep=KEEP_BUILDS, per_device=KEEP_PER_DEVICE, unindexed=KEEP_UNINDEXED):
+    """Delete builds (blob + meta) that are neither among the `keep`
+    most-recently-flashed, nor among the last `per_device` builds of any device, nor
+    among the `unindexed` newest stored builds without an index row (by file mtime),
+    nor pending compression (.src.tmp). Recency is the latest index ts referencing
+    each sha. The index itself is kept intact as flash history; aged-out entries
+    just lose their ELF."""
+    if not os.path.isdir(BLOBS_DIR):
+        return
+    with _archive_lock():
+        keep_set, indexed = _kept_indexed(_read_index(), keep, per_device)
+        un = _unindexed(indexed)
+        keep_set.update(sorted(un, key=un.get, reverse=True)[:unindexed])
+        names = os.listdir(BLOBS_DIR)
+        keep_set.update(n.split('.', 1)[0] for n in names if n.endswith('.src.tmp'))
+        _prune_log_init()
+        for name in names:
+            sha8 = name.split('.', 1)[0]
+            if name.endswith('.tmp') or sha8 in keep_set:
+                continue
+            if name.endswith('.elf.zst'):
+                with open(PRUNED, 'a') as f:  # before the delete: verify tells pruned from lost
+                    f.write(json.dumps(dict(ts=_now_iso(), sha8=sha8)) + '\n')
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(os.path.join(BLOBS_DIR, name))
+            if name.endswith('.elf.zst'):
+                print(f'pruned build {sha8} (retention cap {keep})')
 
 
 def _meta_sha(sha):
@@ -538,12 +749,15 @@ def extract(sha, dest=None, verify=True):
     """Decompress an archived ELF to `dest` (or a tmp file). Returns the path.
     `sha` may be a prefix (>= 8 hex chars); all of it must match the recorded
     sha. With `verify`, the decompressed ELF must hash to the recorded sha
-    (app_elf_sha256 is sha256 of the ELF file), else ShaMismatch."""
+    (app_elf_sha256 is sha256 of the ELF file), else ShaMismatch. A build still
+    (or no longer) compressing is copied from its whole `.src.tmp` copy."""
     full = _meta_sha(sha)
     if full is None and os.path.exists(os.path.join(BLOBS_DIR, f'{sha[:8].lower()}.json')):
         raise ShaMismatch(f'archived build {sha[:8]} is not {sha}')
     blob = _blob_for_sha(sha)
-    if not blob:
+    src = _paths(sha[:8].lower())[2]
+    whole_src = not blob and full and os.path.exists(src) and _file_sha(src) == full
+    if not blob and not whole_src:
         if any(os.path.exists(os.path.join(BLOBS_DIR, f'{sha[:8]}.elf.zst{x}'))
                for x in ('.tmp', '.src.tmp')):
             raise FileNotFoundError(f'build {sha[:8]} is still compressing — retry shortly')
@@ -551,8 +765,12 @@ def extract(sha, dest=None, verify=True):
     if dest is None:
         fd, dest = tempfile.mkstemp(prefix=f'idf-{sha[:8]}-', suffix='.elf')
         os.close(fd)
-    with open(dest, 'wb') as out:
-        subprocess.run(['zstd', '-dc', blob], stdout=out, check=True)
+    if whole_src:
+        blob = src
+        shutil.copyfile(src, dest)
+    else:
+        with open(dest, 'wb') as out:
+            subprocess.run(['zstd', '-dc', blob], stdout=out, check=True)
     if verify and full:
         h = hashlib.sha256(open(dest, 'rb').read()).hexdigest()
         if h != full:
@@ -562,11 +780,21 @@ def extract(sha, dest=None, verify=True):
     return dest
 
 
+def unindexed_builds():
+    """[(sha8, mtime, meta or {})] of stored builds no index row names, newest first."""
+    un = _unindexed(_kept_indexed(_read_index(), 0, 0)[1])
+    return [(s, t, blob_meta(s) or {}) for s, t in sorted(un.items(), key=lambda kv: -kv[1])]
+
+
 def verify(device=None, deep=False):
-    """Print every index row whose sha holds another build's ELF (and, with `deep`,
-    every blob that does not hash to its sha). Returns 1 if any, else 0."""
+    """Print every index row whose sha holds another build's ELF, every build retention
+    keeps for its rows whose ELF is gone (LOST, not pruned), every `.src.tmp` copy no
+    live run is compressing (ORPHAN) and, with `deep`, every blob that does not hash to
+    its sha. Stored builds without a row are listed for information. Returns 1 if any
+    problem, else 0."""
     bad, seen = 0, set()
-    for r in _read_index():
+    rows = _read_index()
+    for r in rows:
         if device and r['device'] != device:
             continue
         if why := row_problem(r):
@@ -579,6 +807,36 @@ def verify(device=None, deep=False):
             except Exception as e:
                 bad += 1
                 print(f"BAD BLOB {r['sha'][:8]}: {e}")
+    kept, _ = _kept_indexed(rows, KEEP_BUILDS, KEEP_PER_DEVICE)
+    start, pruned = _pruned()
+    old = 0
+    for s in sorted(kept):
+        rs = [r for r in rows if r['sha'][:8] == s and (not device or r['device'] == device)]
+        if not rs or any(os.path.exists(p) for p in (_paths(s)[0], _paths(s)[2])):
+            continue
+        last = max(_dt(r['ts']) for r in rs)
+        if s in pruned and pruned[s] >= last:
+            continue  # pruned after its last flash, by a narrower retention
+        if not start or last < start:
+            old += 1  # may have been pruned by a rule older than the prune log
+            continue
+        bad += 1
+        print(f"LOST {s}: no ELF and not pruned since its last flash, though retention keeps it for "
+              + ', '.join(f"{r['device']} {r['ts']} {r.get('version', '')}" for r in rs[-3:]))
+    if old:
+        print(f'UNVERIFIED {old} build(s) retention keeps have no ELF but predate the prune log '
+              f'({start or "none yet"}): pruned or lost, cannot tell')
+    for name in sorted(os.listdir(BLOBS_DIR)) if os.path.isdir(BLOBS_DIR) else []:
+        if name.endswith('.src.tmp'):
+            p = os.path.join(BLOBS_DIR, name)
+            if _held(p):
+                print(f'COMPRESSING {name[:8]}')
+            elif os.path.exists(p):
+                bad += 1
+                print(f'ORPHAN {p}: a copy no run is compressing (the next store/archive resumes it)')
+    for s, t, meta in unindexed_builds():
+        print(f"UNINDEXED {s} {meta.get('version', '?')}: stored "
+              f"{datetime.datetime.fromtimestamp(t).isoformat(timespec='seconds')}, no flash row")
     print(f'{bad} problem(s)' if bad else 'all flash events point at their own build')
     return 1 if bad else 0
 
@@ -603,6 +861,12 @@ def main():
     a.add_argument('--version', help='override version (default from .bin app_desc)')
     a.add_argument('--foreground', action='store_true',
                    help='compress synchronously instead of detaching')
+
+    s = sub.add_parser('store', help='store a build ELF without logging a flash (exit 1 if not stored)')
+    s.add_argument('--build-dir')
+    s.add_argument('--elf')
+    s.add_argument('--bin')
+    s.add_argument('--foreground', action='store_true', help='compress synchronously')
 
     l = sub.add_parser('list', help='show flash history ("!" marks a row whose ELF is another build)')
     l.add_argument('--device')
@@ -633,6 +897,14 @@ def main():
         return 0 if archive(args.device, args.method, args.elf, args.bin, args.at, args.version,
                             build_dir=args.build_dir, background=not args.foreground) else 1
 
+    if args.cmd == 'store':
+        sha = store(bin=args.bin, elf=args.elf, build_dir=args.build_dir,
+                    background=not args.foreground)
+        if sha and args.foreground and not _blob_for_sha(sha):  # must exist by now
+            print(f'elf-archive: ERROR build {sha[:8]} not in {BLOBS_DIR}', file=sys.stderr)
+            sha = None
+        return 0 if sha else 1
+
     if args.cmd == 'list':
         rows = _read_index()
         if args.device:
@@ -642,6 +914,9 @@ def main():
                   f"{'!' if row_problem(r) else ' '} {r.get('version', '')}")
         if not rows:
             print('(no flash events recorded)')
+        for sha8, t, meta in [] if args.device else unindexed_builds():
+            print(f"{datetime.datetime.fromtimestamp(t).isoformat(timespec='seconds')}  "
+                  f"{'(stored)':<14} {'-':<6} {sha8}? {meta.get('version', '')}")
         return 0
 
     if args.cmd == 'verify':
